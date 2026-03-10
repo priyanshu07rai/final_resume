@@ -2,7 +2,8 @@ import functools
 import bcrypt
 import sqlite3
 import secrets
-import smtplib
+import urllib.request
+import json
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime, timedelta
@@ -69,16 +70,64 @@ def send_otp_email(to_email, otp):
     """
     msg.attach(MIMEText(html_body, 'html'))
 
-    try:
-        with smtplib.SMTP(server, port) as smtp:
-            if use_tls:
-                smtp.starttls()
-            smtp.login(username, password)
-            smtp.sendmail(username, to_email, msg.as_string())
+    # New HTTP API approach to bypass Render SMTP firewall
+    brevo_api_key = cfg.get('MAIL_PASSWORD') # Re-using this env var for the API key for convenience
+    
+    if not brevo_api_key or (not brevo_api_key.startswith('xkeys') and not brevo_api_key.startswith('SG.')):
+        # Fallback to local dev testing if no supported API key is provided
+        import threading
+        import smtplib
+        def _send_async():
+            try:
+                with smtplib.SMTP('smtp.gmail.com', 587, timeout=10) as smtp:
+                    smtp.starttls()
+                    smtp.login(username, cfg.get('MAIL_PASSWORD'))
+                    smtp.sendmail(username, to_email, msg.as_string())
+            except:
+                pass
+        threading.Thread(target=_send_async).start()
         return True
-    except Exception as e:
-        current_app.logger.error(f"Failed to send OTP email: {e}")
-        return False
+
+    import threading
+    def _send_async():
+        if brevo_api_key.startswith('SG.'):
+            # SendGrid API
+            url = "https://api.sendgrid.com/v3/mail/send"
+            headers = {
+                "Authorization": f"Bearer {brevo_api_key}",
+                "Content-Type": "application/json"
+            }
+            payload = {
+                "personalizations": [{"to": [{"email": to_email}], "subject": "AI Hiring Platform — Email Verification"}],
+                "from": {"email": username, "name": "AI Hiring Platform"},
+                "content": [{"type": "text/html", "value": html_body}]
+            }
+        else:
+            # Brevo API
+            url = "https://api.brevo.com/v3/smtp/email"
+            headers = {
+                "accept": "application/json",
+                "api-key": brevo_api_key,
+                "content-type": "application/json"
+            }
+            payload = {
+                "sender": {"name": "AI Hiring Platform", "email": username},
+                "to": [{"email": to_email}],
+                "subject": "AI Hiring Platform — Email Verification",
+                "htmlContent": html_body
+            }
+
+        data = json.dumps(payload).encode('utf-8')
+        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                pass
+        except Exception as e:
+            current_app.logger.error(f"Email API error: {e}")
+
+    # Run in background to prevent Gunicorn worker timeout
+    threading.Thread(target=_send_async).start()
+    return True
 
 
 # ─── Registration (Step 1: Collect data + send OTP) ─────────────────────────
@@ -316,6 +365,58 @@ def login():
             flash(error)
 
     return render_template('login.html')
+
+
+# ─── Test Endpoint ───────────────────────────────────────────────────────────
+
+@auth_bp.route('/test_email')
+def test_email():
+    cfg = current_app.config
+    username = cfg.get('MAIL_USERNAME', 'q2494301@gmail.com')
+    brevo_api_key = cfg.get('MAIL_PASSWORD')
+    to_email = request.args.get('email', username)
+
+    import traceback
+    result = "Starting HTTP API test...<br>"
+    
+    if not brevo_api_key or (not brevo_api_key.startswith('xkeys') and not brevo_api_key.startswith('SG.')):
+        return result + "<b>Error:</b> MAIL_PASSWORD is not set to a valid API key (must start with 'xkeys' for Brevo or 'SG.' for SendGrid)."
+
+    if brevo_api_key.startswith('SG.'):
+        url = "https://api.sendgrid.com/v3/mail/send"
+        headers = {
+            "Authorization": f"Bearer {brevo_api_key}",
+            "Content-Type": "application/json"
+        }
+        payload = {
+            "personalizations": [{"to": [{"email": to_email}], "subject": "Render HTTP Email Test"}],
+            "from": {"email": username, "name": "AI Platform Test"},
+            "content": [{"type": "text/html", "value": "<p>This is a successful SendGrid HTTP test from Render!</p>"}]
+        }
+    else:
+        url = "https://api.brevo.com/v3/smtp/email"
+        headers = {
+            "accept": "application/json",
+            "api-key": brevo_api_key,
+            "content-type": "application/json"
+        }
+        payload = {
+            "sender": {"name": "AI Platform Test", "email": username},
+            "to": [{"email": to_email}],
+            "subject": "Render HTTP Email Test",
+            "htmlContent": "<p>This is a successful Brevo HTTP test from Render!</p>"
+        }
+
+    try:
+        data = json.dumps(payload).encode('utf-8')
+        req = urllib.request.Request(url, data=data, headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=10) as response:
+            res_body = response.read().decode('utf-8')
+            result += f"<b>Success!</b> HTTP Code: {response.getcode()}<br>Response: {res_body}"
+    except Exception as e:
+        result += "<b>ERROR OCCURRED:</b><br><pre>" + traceback.format_exc() + "</pre>"
+    
+    return result
 
 
 # ─── Logout ──────────────────────────────────────────────────────────────────
